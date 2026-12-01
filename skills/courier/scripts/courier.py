@@ -33,6 +33,8 @@ import time
 import re
 import shutil
 import shlex
+import fcntl
+import tempfile
 from pathlib import Path
 
 CODEX = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
@@ -84,11 +86,7 @@ def one(key):
     d = hits[0]
     if key != d["id"]:
         number = session_number(d.get("thread_name"), d["id"])
-        current = {item["id"] for item in load_index().values() if session_number(item.get("thread_name"), item["id"]) == number}
-        bindings = binding_ids(number)
-        if len(current | bindings) > 1:
-            print(f"编号 {number} 曾绑定多个 ID；请用完整 ID", file=sys.stderr)
-            sys.exit(2)
+        assert_binding_available(number, d["id"])
     path = rollout_path(d["id"])
     if not path:
         print(f"会话 {d['id']} 没有 rollout 记录", file=sys.stderr)
@@ -104,22 +102,86 @@ def binding_ids(number):
         return set()
 
 
+def historical_ids(number):
+    """Read every index revision and rollout, including archived and unindexed logs."""
+    found = set()
+    if os.path.isfile(INDEX):
+        with open(INDEX, encoding="utf-8") as source:
+            for row in source:
+                try:
+                    item = json.loads(row)
+                except ValueError:
+                    continue
+                tid = item.get("id")
+                if tid and session_number(item.get("thread_name"), tid) == number:
+                    found.add(tid)
+    # Headers are at the start of real message text. A log filename supplies the
+    # owning ID even when the App never inserted that session into the index.
+    marker = re.compile(r"(?:【投递】[^\n]* → Codex·|【回复】Codex·)" + re.escape(number) + r"(?!\d)")
+    for path in all_logs():
+        tid = log_id(path)
+        try:
+            with open(path, encoding="utf-8", errors="replace") as source:
+                for row in source:
+                    if "Codex·" + number not in row or '"message"' not in row:
+                        continue
+                    try:
+                        payload = json.loads(row).get("payload", {})
+                    except ValueError:
+                        continue
+                    if payload.get("type") != "message":
+                        continue
+                    if any(marker.match(part.get("text", "")) for part in payload.get("content", []) if isinstance(part, dict)):
+                        found.add(tid)
+                        break
+        except OSError:
+            continue
+    return found
+
+
+def assert_binding_available(number, tid, recorded=()):
+    others = ((historical_ids(number) if APP == "codex" else set()) | set(recorded) | binding_ids(number)) - {tid}
+    if others:
+        raise ValueError(f"编号 {number} 冲突：当前会话 ID {tid}，已有会话 ID {', '.join(sorted(others))}")
+
+
 def remember_binding(d):
     path = Path(os.path.expanduser(os.environ.get("COURIER_STATE_DIR", "~/.local/state/courier"))) / "bindings.json"
     number = session_number(d.get("thread_name"), d["id"])
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    ids = set(data.get(number, []))
-    if d["id"] in ids:
-        return
-    ids.add(d["id"])
-    data[number] = sorted(ids)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + "." + str(os.getpid()))
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, path)
+    lock_path = path.with_name(path.name + ".lock")
+    deadline = time.monotonic() + float(os.environ.get("COURIER_BINDING_LOCK_TIMEOUT", "5"))
+    with open(lock_path, "a+b") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"bindings.json 文件锁超时：{lock_path}")
+                time.sleep(0.02)
+        try:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                data = {}
+            assert_binding_available(number, d["id"], data.get(number, []))
+            if d["id"] in data.get(number, []):
+                return
+            data[number] = [d["id"]]
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                             prefix=".bindings-", delete=False) as tmp:
+                tmp_name = tmp.name
+                json.dump(data, tmp, ensure_ascii=False)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            try:
+                os.replace(tmp_name, path)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def events(path):
@@ -1176,7 +1238,11 @@ def main():
         sys.exit(2)
     if a.host and a.host != "mac1" and a.cmd != "doctor":
         sys.exit(remote_dispatch(a))
-    sys.exit(a.fn(a))
+    try:
+        sys.exit(a.fn(a))
+    except (ValueError, TimeoutError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(2)
 
 
 if __name__ == "__main__":

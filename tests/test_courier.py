@@ -7,6 +7,8 @@ import tempfile
 import unittest
 import importlib.util
 import glob
+import fcntl
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -55,7 +57,7 @@ class CourierTest(unittest.TestCase):
             f.write("\n".join(rows) + "\n")
         with open(os.path.join(home, "archived_sessions", f"rollout-2026-01-01T00-00-00-{TID2}.jsonl"), "w", encoding="utf-8") as f:
             f.write(msg("2026-01-01T00:00:00.000Z", "user", "archived marker-77") + "\n")
-        self.env = dict(os.environ, CODEX_HOME=home, COURIER_STATE_DIR=os.path.join(home, "state"))
+        self.env = dict(os.environ, HOME=home, CODEX_HOME=home, COURIER_STATE_DIR=os.path.join(home, "state"))
         self.env.pop("COURIER_AGENTS", None)
         self.env["COURIER_OVERLAY"] = "0"
 
@@ -204,6 +206,67 @@ class CourierTest(unittest.TestCase):
         (state / "bindings.json").write_text(json.dumps({"00159": [TID2]}))
         self.assertEqual(self.run_cli("status", "00159", env=env)[0], 2)
         self.assertEqual(self.run_cli("status", TID, env=env)[0], 0)
+
+    def test_unindexed_archived_number_conflict(self):
+        archived = Path(self.tmp.name) / "archived_sessions" / f"rollout-2026-01-01T00-00-00-{TID2}.jsonl"
+        archived.write_text(msg("2026-01-01T00:00:00Z", "user", "【投递】Claude Code·0007 → Codex·00159\nwork") + "\n")
+        code, out = self.run_cli("status", "00159")
+        self.assertNotEqual(code, 0)
+        self.assertIn(TID, out)
+        self.assertIn(TID2, out)
+
+    def test_old_index_revision_conflict(self):
+        index = Path(self.tmp.name) / "session_index.jsonl"
+        with index.open("a") as target:
+            target.write(json.dumps({"id": TID2, "thread_name": "00159 old title"}) + "\n")
+            target.write(json.dumps({"id": TID2, "thread_name": "00160 current title"}) + "\n")
+        code, out = self.run_cli("status", "00159")
+        self.assertNotEqual(code, 0)
+        self.assertIn(TID, out)
+        self.assertIn(TID2, out)
+        body = self.write("conflict.txt", "action: x\ntarget: y\nparams: z\nevidence_required: log")
+        code, out = self.run_cli("compose", "--from-agent", "Codex", "--from-session", "0007", "--to", TID, "--file", body)
+        self.assertNotEqual(code, 0)
+        self.assertIn(TID2, out)
+
+    def test_concurrent_bindings_are_atomic_and_idempotent(self):
+        state = Path(self.env["COURIER_STATE_DIR"])
+        state.mkdir()
+        lock = state / "bindings.json.lock"
+        script = """import importlib.util,sys
+s=importlib.util.spec_from_file_location('courier',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m)
+m.remember_binding({'id':sys.argv[2], 'thread_name':sys.argv[3]})
+"""
+        with open(lock, "a+b") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            procs = [subprocess.Popen([sys.executable, "-c", script, SCRIPT, tid, title], env=self.env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                     for tid, title in ((TID, "00159 first"), (TID2, "00160 second"))]
+            time.sleep(0.2)
+            self.assertTrue(all(p.poll() is None for p in procs), "both writers must wait on the same held lock")
+            fcntl.flock(held, fcntl.LOCK_UN)
+        for p in procs:
+            _, err = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 0, err)
+        data = json.loads((state / "bindings.json").read_text())
+        self.assertEqual(data["00159"], [TID])
+        self.assertEqual(data["00160"], [TID2])
+        before = (state / "bindings.json").read_bytes()
+        with patch.object(courier, "CODEX", self.tmp.name), patch.object(courier, "INDEX", os.path.join(self.tmp.name, "session_index.jsonl")), patch.dict(os.environ, self.env):
+            courier.remember_binding({"id": TID, "thread_name": "00159 first"})
+        self.assertEqual((state / "bindings.json").read_bytes(), before)
+
+    def test_binding_lock_timeout(self):
+        state = Path(self.env["COURIER_STATE_DIR"])
+        state.mkdir()
+        with open(state / "bindings.json.lock", "a+b") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            env = dict(self.env, COURIER_BINDING_LOCK_TIMEOUT="0.1")
+            code = "import importlib.util,sys; s=importlib.util.spec_from_file_location('m',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.remember_binding({'id':sys.argv[2],'thread_name':'00159 x'})"
+            result = subprocess.run([sys.executable, "-c", code, SCRIPT, TID], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("文件锁超时", result.stderr)
+        self.assertFalse((state / "bindings.json").exists())
 
     def test_remote_send_requires_full_id_and_header(self):
         body = self.write("remote.txt", "【投递】Claude Code·001 → Codex·00159\n\nprobe")
