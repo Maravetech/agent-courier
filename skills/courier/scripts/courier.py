@@ -775,8 +775,8 @@ def remote_send(a):
     parsed = parse_header(body)
     if not parsed:
         print("拒发：正文第一行没有投递抬头", file=sys.stderr); return 2
-    if getattr(a, "probe", False) and (not a.new or "通道自检" not in body):
-        print("--probe 只用于新建通道自检", file=sys.stderr); return 2
+    if getattr(a, "probe", False) and not a.new:
+        print("--probe 只用于新建探测", file=sys.stderr); return 2
     if not a.new and not a.key:
         print("续接要给完整 ID", file=sys.stderr); return 2
     if not a.new and not re.fullmatch(r"[0-9a-f-]{36}", a.key):
@@ -934,7 +934,8 @@ def cmd_send(a):
             print("续接已有会话要给 ID 或标题；新建会话用 --new", file=sys.stderr)
             return 2
         d, _ = one(a.key)
-        remember_binding(d)
+        if not getattr(a, "probe", False):
+            remember_binding(d)
         tid = d["id"]
         argv = ["codex", "exec", "resume", "--skip-git-repo-check"]
         if a.sandbox:
@@ -1162,7 +1163,7 @@ def main():
     check.add_argument("--to", required=True); check.set_defaults(fn=cmd_overlay_check)
     n = sub.add_parser("send"); n.add_argument("key", nargs="?"); n.add_argument("--file", required=True)
     n.add_argument("--new", action="store_true"); n.add_argument("--cwd")
-    n.add_argument("--probe", action="store_true", help="只用于无副作用通道自检；不占用常驻派单方登记")
+    n.add_argument("--probe", action="store_true", help="新建探测会话，不写派单方登记")
     n.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"])
     n.set_defaults(fn=cmd_send)
     a = ap.parse_args()

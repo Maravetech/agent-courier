@@ -215,6 +215,48 @@ class CourierTest(unittest.TestCase):
         with patch.object(courier.subprocess, "run", side_effect=AssertionError("SSH must not run")):
             self.assertEqual(courier.remote_send(args), 2)
 
+    def test_remote_probe_preserves_dispatcher_and_normal_send_claims(self):
+        home = Path(self.tmp.name) / "remote-home"
+        binary = home / ".local/bin/codex"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\necho 'session id: 01aaaaaa-0000-7000-8000-000000000001'\n")
+        binary.chmod(0o755)
+        state = home / ".local/state/courier"
+        state.mkdir(parents=True)
+        owner = state / "dispatcher.json"
+        original = b'{ "sender" : "Claude Code\u00b7003" }\n'
+        owner.write_bytes(original)
+        payload = {"new": True, "key": None, "body": "【投递】Codex·0007 → Codex·新建\n\n探测", "sender": "Codex·0007", "sandbox": None, "probe": True}
+        env = dict(os.environ, HOME=str(home))
+        result = subprocess.run([sys.executable, "-c", courier.REMOTE_SEND], input=json.dumps(payload), text=True, capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(owner.read_bytes(), original)
+        payload["probe"] = False
+        result = subprocess.run([sys.executable, "-c", courier.REMOTE_SEND], input=json.dumps(payload), text=True, capture_output=True, env=env)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(owner.read_bytes(), original)
+        owner.unlink()
+        result = subprocess.run([sys.executable, "-c", courier.REMOTE_SEND], input=json.dumps(payload), text=True, capture_output=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(owner.read_text())["sender"], "Codex·0007")
+
+    def test_host_probe_payload_and_header_validation(self):
+        body = self.write("host-probe.txt", "【投递】Codex·0007 → Codex·新建\n\n探测")
+        args = SimpleNamespace(file=body, new=True, key=None, host="mac3", sandbox=None, probe=True)
+        captured = []
+        def fake_ssh(argv, **kwargs):
+            if "verify" in argv[-1]:
+                return SimpleNamespace(returncode=0, stdout="已送达\n", stderr="")
+            captured.append(json.loads(kwargs["input"]))
+            return SimpleNamespace(returncode=0, stdout="SESSION_ID=" + TID + "\n", stderr="")
+        with patch.object(courier.subprocess, "run", side_effect=fake_ssh):
+            self.assertEqual(courier.remote_send(args), 0)
+        self.assertTrue(captured[0]["probe"])
+        self.assertEqual(captured[0]["body"], Path(body).read_text())
+        args.probe = False
+        with patch.object(courier.subprocess, "run", side_effect=AssertionError("SSH must not run")):
+            self.assertEqual(courier.remote_send(args), 2)
+
 
     def test_ui_send_requires_exact_target_and_rechecks_before_click(self):
         body = self.write("delivery.txt", "【投递】Claude Code·0007 → Codex·00159\n\nhello")
