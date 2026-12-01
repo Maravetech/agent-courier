@@ -3,18 +3,12 @@ import Darwin
 
 // Retain the latest matching delivery across user interjections and retry turns.
 final class RolloutTracker {
-    private static let timestamp = {
-        let format = ISO8601DateFormatter()
-        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return format
-    }()
-    private var deliveryFloor: Double?
     private var offset: Int64 = 0, inode: UInt64 = 0
     private var anchored = false, reply = "", state = "working"
-    func read(_ path: String, senderApp: String, sender: String, targetApp: String, target: String, notBefore: Double? = nil) -> String? {
+    func read(_ path: String, senderApp: String, sender: String, targetApp: String, target: String) -> String? {
         guard let file = fopen(path, "r") else { return nil }
-        let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: 65536)
-        defer { buffer.deallocate(); fclose(file) }
+        var buffer: UnsafeMutablePointer<CChar>?, capacity = 0
+        defer { free(buffer); fclose(file) }
         let delivery = "【投递】\(senderApp)·\(sender) → \(targetApp)·\(target)"
         let expected = "【回复】\(targetApp)·\(target) → \(senderApp)·\(sender)"
         var info = stat()
@@ -22,36 +16,24 @@ final class RolloutTracker {
         if inode != UInt64(info.st_ino) || info.st_size < offset {
             offset = 0; anchored = false; reply = ""; state = "working"
         }
-        if deliveryFloor != notBefore {
-            deliveryFloor = notBefore
-            anchored = false; reply = ""; state = "working"
-        }
         inode = UInt64(info.st_ino)
         fseeko(file, offset, SEEK_SET)
-        var pending = Data(), skipping = false
-        while fgets(buffer, 65536, file) != nil {
-            let length = strlen(buffer), ended = length > 0 && buffer[length-1] == 10
-            if pending.isEmpty && !skipping {
-                skipping = !["message", "task_started", "task_complete", "turn_aborted", "task_failed", "turn_failed"].contains {
-                    strstr(buffer, "\"type\":\"\($0)\"") != nil || strstr(buffer, "\"type\": \"\($0)\"") != nil
-                }
-            }
-            if !skipping { pending.append(UnsafeRawPointer(buffer).assumingMemoryBound(to: UInt8.self), count: length) }
-            guard ended else { continue }
+        while getline(&buffer, &capacity, file) >= 0 {
+            guard let buffer else { break }
+            guard strlen(buffer) > 0, buffer[strlen(buffer)-1] == 10 else { break }
             offset = ftello(file)
-            defer { pending.removeAll(keepingCapacity: false); skipping = false }
-            guard !skipping else { continue }
+            let relevant = ["message", "task_started", "task_complete", "turn_aborted", "task_failed", "turn_failed"].contains {
+                strstr(buffer, "\"type\":\"\($0)\"") != nil || strstr(buffer, "\"type\": \"\($0)\"") != nil
+            }
+            guard relevant else { continue }
+            let line = String(cString: buffer)
             autoreleasepool {
-                guard let row = try? JSONSerialization.jsonObject(with: pending) as? [String: Any],
+                guard let data = line.data(using: .utf8),
+                      let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let body = row["payload"] as? [String: Any] else { return }
                 if row["type"] as? String == "response_item", body["type"] as? String == "message" {
                     let text = (body["content"] as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined()
                     if body["role"] as? String == "user", text.components(separatedBy: "\n").first == delivery {
-                        if let notBefore {
-                            guard let timestamp = row["timestamp"] as? String,
-                                  let date = Self.timestamp.date(from: timestamp),
-                                  date.timeIntervalSince1970 >= notBefore else { return }
-                        }
                         anchored = true; reply = ""; state = "working"
                     }
                     if anchored, body["role"] as? String == "assistant" { reply = text }

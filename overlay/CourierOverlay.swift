@@ -3,19 +3,18 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import SQLite3
-import ServiceManagement
 
 private struct Point: Codable { let x: Double; let y: Double }
 private struct Pair: Codable {
     let from_app: String, to_app: String, from: String, to: String, state: String
     let reason: String?
     let updated_at: Double
-    let motion_at: Double?, sent_at: Double?
+    let motion_at: Double?
     let source: Point?, target: Point?
     var key: String { "\(from_app)·\(from)→\(to_app)·\(to)" }
     func changing(_ next: String, at time: Double) -> Pair {
         Pair(from_app: from_app, to_app: to_app, from: from, to: to, state: next,
-             reason: reason, updated_at: time, motion_at: time, sent_at: sent_at, source: source, target: target)
+             reason: reason, updated_at: time, motion_at: time, source: source, target: target)
     }
 }
 private struct Snapshot: Codable { let pairs: [Pair] }
@@ -33,24 +32,23 @@ private final class Overlay {
     private var fileSource: DispatchSourceFileSystemObject?
     private var maintenanceTimer: Timer?
     private let renderer = CAOverlayRenderer(scale: { point in displayScale(Point(x: point.x, y: point.y)) })
+    private var iconVisible = false
     private var lastData = Data()
-    private var initialConfig = Data(), lastConfig = Data(), lastLinks = Data()
+    private var lastConfig = Data(), lastLinks = Data()
     private var lastLocate = 0.0
-    private var invalidKeys = Set<String>()
     private var exitGeneration = 0
     private let fixture = ProcessInfo.processInfo.environment["COURIER_OVERLAY_FIXTURE"] == "1"
     private let visualProbe = ProcessInfo.processInfo.environment["COURIER_OVERLAY_VISUAL_PROBE"] == "1"
     private var rolloutSources: [String: DispatchSourceFileSystemObject] = [:]
     private var rolloutTrackers: [String: RolloutTracker] = [:]
     private var rolloutActivity: [String: Double] = [:]
-    private var clickTap: MenuClickTap?
+    private var iconRect = CGRect.zero
+    private var clickTap: CFMachPort?
     private var panelProcess: Process?
     private var instanceLock: Int32 = -1
     private var stateLog: URL { folder.appendingPathComponent("skylight.log") }
     init(_ url: URL) { stateURL = url; folder = url.deletingLastPathComponent(); locator = SidebarLocator(stateDirectory: folder) }
     func start() {
-        initialConfig = OverlayPreference.read(folder)
-        guard OverlayPreference.effective(initialConfig) else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         instanceLock = Darwin.open(folder.appendingPathComponent("instance.lock").path, O_CREAT | O_RDWR, mode_t(0o600))
         guard instanceLock >= 0, flock(instanceLock, LOCK_EX | LOCK_NB) == 0 else {
@@ -58,14 +56,7 @@ private final class Overlay {
         }
         if let error = caInit() { log("private_symbol_missing: \(String(cString: error))"); return }
         locator.observeChanges { [weak self] in self?.reload(force: true) }
-        if !fixture {
-            setupClickTap()
-            CGDisplayRegisterReconfigurationCallback({ _, flags, context in
-                guard !flags.contains(.beginConfigurationFlag), let context else { return }
-                let overlay = Unmanaged<Overlay>.fromOpaque(context).takeUnretainedValue()
-                DispatchQueue.main.async { overlay.reload(force: true) }
-            }, Unmanaged.passUnretained(self).toOpaque())
-        }
+        if !fixture { setupClickTap() }
         let fd = Darwin.open(folder.path, O_EVTONLY)
         if fd >= 0 {
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename], queue: .main)
@@ -73,7 +64,6 @@ private final class Overlay {
             source.setCancelHandler { Darwin.close(fd) }
             source.resume(); fileSource = source
         }
-        invalidKeys = PairDirectory.load(stateURL).invalidKeys
         reload(force: true)
         RunLoop.main.run()
     }
@@ -82,13 +72,11 @@ private final class Overlay {
         let fd = Darwin.open(stateLog.path, O_WRONLY | O_APPEND | O_CREAT, mode_t(0o600))
         if fd >= 0 { data.withUnsafeBytes { _ = Darwin.write(fd, $0.baseAddress, $0.count) }; Darwin.close(fd) }
     }
-    private func stillEnabled(_ config: Data) -> Bool {
-        OverlayPreference.effective(config) && (config == initialConfig || OverlayPreference.configured(config))
-    }
-    private func stop() -> Never {
-        if panelProcess?.isRunning == true { panelProcess?.terminate() }
-        renderer.clear()
-        exit(0)
+    private var enabled: Bool {
+        if ProcessInfo.processInfo.environment["COURIER_OVERLAY"] == "0" { return false }
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("config.json")),
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Bool] else { return true }
+        return body["enabled"] ?? true
     }
     private var disconnected: Set<String> {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("links.json")),
@@ -97,39 +85,51 @@ private final class Overlay {
     }
     private func setupClickTap() {
         guard CGPreflightListenEventAccess() else { log("menu_click_unavailable: input monitoring not authorized"); return }
-        let tap = MenuClickTap(onClick: { [weak self] in self?.openPanel(at: $0) },
-                               log: { [weak self] in self?.log($0) })
+        let mask = (CGEventMask(1) << CGEventType.leftMouseDown.rawValue) | (CGEventMask(1) << CGEventType.leftMouseUp.rawValue)
+        let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                    eventsOfInterest: mask, callback: { _, type, event, context in
+            guard let context else { return Unmanaged.passUnretained(event) }
+            let overlay = Unmanaged<Overlay>.fromOpaque(context).takeUnretainedValue()
+            if overlay.iconVisible && overlay.iconRect.contains(event.location) {
+                if type == .leftMouseDown { overlay.openPanel() }
+                return nil
+            }
+            return Unmanaged.passUnretained(event)
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        guard let tap else { log("menu_click_unavailable: event tap failed"); return }
         clickTap = tap
-        tap.start()
+        let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
     }
-    private func openPanel(at point: CGPoint) {
-        guard renderer.iconFrame?.contains(point) == true else { return }
+    private func openPanel() {
         if panelProcess?.isRunning == true { return }
-        let panel = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/CourierPanel.app")
-        guard Bundle(url: panel)?.executableURL != nil else { log("menu_panel_missing"); return }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        var arguments = ["-W", "-n", "-a", panel.path]
-        for key in ["CODEX_HOME", "COURIER_CLAUDE_SESSIONS", "COURIER_OVERLAY"] {
-            if let value = ProcessInfo.processInfo.environment[key] { arguments += ["--env", "\(key)=\(value)"] }
-        }
-        process.arguments = arguments + ["--args", stateURL.path, String(getpid())]
+        let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/courier-panel")
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else { log("menu_panel_missing"); return }
+        let process = Process(); process.executableURL = binary; process.arguments = [stateURL.path]
         do { try process.run(); panelProcess = process } catch { log("menu_panel_failed: \(error.localizedDescription)") }
+    }
+    private func updateIcon(_ present: Bool) {
+        iconVisible = present
+        if present && iconRect == .zero {
+            let screen = CGDisplayBounds(CGMainDisplayID())
+            iconRect = CGRect(x: min(screen.maxX-200, screen.midX+180), y: screen.minY+2, width: 28, height: 24)
+        }
     }
     private func reload(force: Bool = false) {
         let quit = folder.appendingPathComponent("quit")
         if FileManager.default.fileExists(atPath: quit.path) {
             try? FileManager.default.removeItem(at: quit)
-            stop()
+            exit(0)
         }
-        let config = OverlayPreference.read(folder)
-        guard stillEnabled(config) else { stop() }
         let data = (try? Data(contentsOf: stateURL)) ?? Data()
+        let config = (try? Data(contentsOf: folder.appendingPathComponent("config.json"))) ?? Data()
         let links = (try? Data(contentsOf: folder.appendingPathComponent("links.json"))) ?? Data()
         let now = Date().timeIntervalSince1970
         guard force || data != lastData || config != lastConfig || links != lastLinks || now-lastLocate >= 1 else { return }
         lastData = data; lastConfig = config; lastLinks = links; lastLocate = now
         let all = (try? JSONDecoder().decode(Snapshot.self, from: data))?.pairs ?? []
+        updateIcon(!all.isEmpty)
         exitGeneration += 1
         if all.isEmpty {
             let generation = exitGeneration
@@ -139,11 +139,10 @@ private final class Overlay {
                 exit(0)
             }
         }
-        if !visualProbe { autoreleasepool { watchRollouts(all) } }
+        if !visualProbe { watchRollouts(all) }
         let disconnectedKeys = disconnected
-        let selected = Array(all.filter { !invalidKeys.contains($0.key) && $0.state != "archived_source" }
-            .sorted { $0.updated_at > $1.updated_at }.prefix(10))
-        let slots = PairPalette.slots(for: selected.map(\.key))
+        let selected = enabled ? Array(all.filter { $0.state != "archived_source" }
+            .sorted { $0.updated_at > $1.updated_at }.prefix(10)) : []
         var entries: [CAEntry] = [], sourceOffsets: [String: Int] = [:]
         for pair in selected {
             let a = fixture ? pair.source.map { CGPoint(x: $0.x, y: $0.y) } : locator.locate(app: pair.from_app, number: pair.from)
@@ -151,15 +150,14 @@ private final class Overlay {
             guard let a, let b else { continue }
             let sender = "\(pair.from_app)·\(pair.from)"
             let offset = sourceOffsets[sender, default: 0]; sourceOffsets[sender] = offset+1
-            entries.append(CAEntry(key: pair.key, colorSlot: slots[pair.key] ?? 0,
+            entries.append(CAEntry(key: pair.key,
                 source: CGPoint(x: a.x-Double(offset)*9, y: a.y), target: b,
                 state: pair.state, motionAt: pair.motion_at ?? pair.updated_at,
                 disconnected: disconnectedKeys.contains(pair.key)))
         }
-        if !renderer.update(entries, iconRect: all.isEmpty ? nil : currentMenuIconFrame(), enabled: true) {
-            log("ca_renderer_unavailable")
+        if !renderer.update(entries, iconRect: iconVisible ? iconRect : nil, enabled: enabled) {
+            iconVisible = false; log("ca_renderer_unavailable")
         }
-        clickTap?.setFrame(renderer.iconFrame)
         if all.isEmpty { maintenanceTimer?.invalidate(); maintenanceTimer = nil }
         else if maintenanceTimer == nil && !visualProbe {
             maintenanceTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.maintenanceTick() }
@@ -171,13 +169,16 @@ private final class Overlay {
     private func watchRollouts(_ all: [Pair]) {
         let active = Set(all.filter { $0.to_app == "Codex" }.map(\.key))
         for (key, source) in rolloutSources where !active.contains(key) { source.cancel(); rolloutSources.removeValue(forKey: key) }
-        let waiting = all.filter { active.contains($0.key) && rolloutSources[$0.key] == nil }
-        guard !waiting.isEmpty else { return }
-        let index = CodexIndex.read(codexHome, numbers: Set(waiting.map(\.to))).entries
-        for pair in waiting {
-            guard let id = index[pair.to]?.id, !id.isEmpty,
-                  let files = FileManager.default.enumerator(at: codexHome.appendingPathComponent("sessions"), includingPropertiesForKeys: nil),
-                  let log = files.lazy.compactMap({ $0 as? URL }).first(where: { $0.lastPathComponent.hasSuffix("\(id).jsonl") }) else { continue }
+        if active.isEmpty { return }
+        guard let index = try? String(contentsOf: codexHome.appendingPathComponent("session_index.jsonl"), encoding: .utf8) else { return }
+        let entries = index.split(separator: "\n").compactMap { line -> [String: String]? in
+            guard let value = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return nil }
+            return ["id": value["id"] as? String ?? "", "title": value["thread_name"] as? String ?? ""]
+        }
+        for pair in all where pair.to_app == "Codex" && rolloutSources[pair.key] == nil {
+            guard let id = entries.last(where: { $0["title"]?.hasPrefix(pair.to + " ") == true })?["id"] else { continue }
+            guard let files = FileManager.default.enumerator(at: codexHome.appendingPathComponent("sessions"), includingPropertiesForKeys: nil),
+                  let log = files.compactMap({ $0 as? URL }).first(where: { $0.lastPathComponent.hasSuffix("\(id).jsonl") }) else { continue }
             let fd = Darwin.open(log.path, O_EVTONLY)
             guard fd >= 0 else { continue }
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: .main)
@@ -192,42 +193,107 @@ private final class Overlay {
         guard lock >= 0 else { return }
         defer { flock(lock, LOCK_UN); Darwin.close(lock) }
         flock(lock, LOCK_EX)
-        guard stillEnabled(OverlayPreference.read(folder)) else { return }
         let tracker = rolloutTrackers[token] ?? RolloutTracker()
         rolloutTrackers[token] = tracker
         guard let snapshot = try? JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: stateURL)),
               let pair = snapshot.pairs.first(where: { $0.key == token }),
               let state = tracker.read(log.path, senderApp: pair.from_app, sender: pair.from,
-                                       targetApp: pair.to_app, target: pair.to, notBefore: pair.sent_at) else { return }
+                                       targetApp: pair.to_app, target: pair.to) else { return }
         rolloutActivity[token] = Date().timeIntervalSince1970
         if state == pair.state { return }
         let changedAt = Date().timeIntervalSince1970
         let returning = ["replied", "error", "wrong_header", "stuck", "archived_target"].contains(state)
         let updated = snapshot.pairs.map { item in item.key == token ? Pair(from_app: item.from_app, to_app: item.to_app,
             from: item.from, to: item.to, state: state, reason: item.reason, updated_at: changedAt,
-            motion_at: returning ? changedAt : item.motion_at ?? item.updated_at, sent_at: item.sent_at, source: item.source, target: item.target) : item }
+            motion_at: returning ? changedAt : item.motion_at ?? item.updated_at, source: item.source, target: item.target) : item }
         if let data = try? JSONEncoder().encode(Snapshot(pairs: updated)) { try? data.write(to: stateURL, options: .atomic) }
     }
+    private func archived(_ app: String, _ number: String) -> Bool {
+        if app == "Codex" {
+            guard let index = try? String(contentsOf: codexHome.appendingPathComponent("session_index.jsonl"), encoding: .utf8) else { return false }
+            let ids = index.split(separator: "\n").compactMap { line -> String? in
+                guard let row = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                      (row["thread_name"] as? String)?.hasPrefix(number + " ") == true else { return nil }
+                return row["id"] as? String
+            }
+            guard !ids.isEmpty else { return false }
+            var db: OpaquePointer?
+            let path = codexHome.appendingPathComponent("state_5.sqlite").path
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else { return false }
+            defer { sqlite3_close(db) }
+            var found = 0
+            for id in ids {
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "SELECT archived FROM threads WHERE id=?", -1, &statement, nil) == SQLITE_OK else { return false }
+                _ = id.withCString { sqlite3_bind_text(statement, 1, $0, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
+                if sqlite3_step(statement) == SQLITE_ROW {
+                    found += 1
+                    if sqlite3_column_int(statement, 0) == 0 { sqlite3_finalize(statement); return false }
+                }
+                sqlite3_finalize(statement)
+            }
+            return found > 0
+        }
+        return false
+    }
+    private func archivedClaudeNumbers() -> Set<String> {
+        let root = fixture ? folder.deletingLastPathComponent().appendingPathComponent("claude") :
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/Claude/claude-code-sessions")
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+        var status: [String: Bool] = [:]
+        for case let file as URL in files where file.pathExtension == "json" {
+            autoreleasepool {
+                guard let data = try? Data(contentsOf: file),
+                      let row = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let title = row["title"] as? String else { return }
+                let number = String(title.prefix(4))
+                guard number.count == 4, number.allSatisfy(\.isNumber), title.hasPrefix(number + " ") else { return }
+                status[number] = (status[number] ?? true) && ((row["isArchived"] as? Bool) == true)
+            }
+        }
+        return Set(status.compactMap { $0.value ? $0.key : nil })
+    }
     private func maintain() {
-        let invalid = PairDirectory.load(stateURL).invalidKeys
-        if invalid != invalidKeys { invalidKeys = invalid; reload(force: true) }
         let lock = Darwin.open(folder.appendingPathComponent("state.lock").path, O_CREAT | O_RDWR, mode_t(0o600))
         guard lock >= 0 else { return }
         defer { flock(lock, LOCK_UN); Darwin.close(lock) }
         flock(lock, LOCK_EX)
-        guard stillEnabled(OverlayPreference.read(folder)),
-              let data = try? Data(contentsOf: stateURL),
+        guard let data = try? Data(contentsOf: stateURL),
               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
         let now = Date().timeIntervalSince1970
-        let updated = snapshot.pairs.map { pair in
-            ["sending", "delivered", "working"].contains(pair.state) &&
-            now - max(pair.updated_at, rolloutActivity[pair.key] ?? 0) >= 600 ? pair.changing("stuck", at: now) : pair
+        let claudeArchived = archivedClaudeNumbers()
+        var changed = false, retained: [Pair] = []
+        for pair in snapshot.pairs {
+            let sourceArchived = pair.from_app == "Claude Code" ? claudeArchived.contains(pair.from) : archived(pair.from_app, pair.from)
+            if sourceArchived { changed = true; continue }
+            if pair.state == "archived_target" && now - pair.updated_at >= 2.8 { changed = true; continue }
+            var item = pair
+            let targetArchived = pair.to_app == "Claude Code" ? claudeArchived.contains(pair.to) : archived(pair.to_app, pair.to)
+            if targetArchived, pair.state != "archived_target" {
+                item = pair.changing("archived_target", at: now); changed = true
+            } else if ["sending", "delivered", "working"].contains(pair.state),
+                      now - max(pair.updated_at, rolloutActivity[pair.key] ?? 0) >= 600 {
+                item = pair.changing("stuck", at: now); changed = true
+            }
+            retained.append(item)
         }
-        if zip(updated, snapshot.pairs).contains(where: { $0.state != $1.state }),
-           let output = try? JSONEncoder().encode(Snapshot(pairs: updated)) { try? output.write(to: stateURL, options: .atomic) }
+        guard changed else { return }
+        if let output = try? JSONEncoder().encode(Snapshot(pairs: retained)) {
+            try? output.write(to: stateURL, options: .atomic)
+        }
+        let valid = Set(retained.map(\.key))
+        let links = folder.appendingPathComponent("links.json")
+        if let contents = try? Data(contentsOf: links),
+           let body = try? JSONSerialization.jsonObject(with: contents) as? [String: [String]],
+           let old = body["disconnected"] {
+            let fresh = old.filter { valid.contains($0) }
+            if fresh.count != old.count,
+               let output = try? JSONSerialization.data(withJSONObject: ["disconnected": fresh]) {
+                try? output.write(to: links, options: .atomic)
+            }
+        }
     }
     private func maintenanceTick() {
-        guard stillEnabled(OverlayPreference.read(folder)) else { stop() }
         autoreleasepool {
             if let data = try? Data(contentsOf: stateURL),
                let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) {
@@ -235,7 +301,6 @@ private final class Overlay {
             }
             maintain()
         }
-        if let frame = renderer.iconFrame, frame != currentMenuIconFrame() { reload(force: true) }
         _ = malloc_zone_pressure_relief(nil, 0)
     }
 }
@@ -253,37 +318,6 @@ private final class Overlay {
             let point = SidebarLocator(stateDirectory: base.appendingPathComponent("overlay"))
                 .locate(app: CommandLine.arguments[2], number: CommandLine.arguments[3])
             print(point.map { "x=\($0.x) y=\($0.y)" } ?? "not_visible")
-            return
-        }
-        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--login-item" {
-            guard #available(macOS 13.0, *) else { exit(2) }
-            let service = SMAppService.mainApp
-            do {
-                switch CommandLine.arguments[2] {
-                case "on": try service.register()
-                case "off": try service.unregister()
-                case "status": break
-                default: exit(2)
-                }
-                print(service.status == .enabled ? "on" : "off")
-            } catch { exit(1) }
-            return
-        }
-        if CommandLine.arguments.contains("--list") {
-            let report = PairDirectory.load(url)
-            if CommandLine.arguments.contains("--json"), let data = try? JSONEncoder().encode(report) {
-                print(String(decoding: data, as: UTF8.self))
-            } else {
-                print("\(report.apps) 个 App · \(report.sessions) 个会话开启投递 · \(report.displayed) 对正在显示 · \(report.invalid) 对已失效")
-                for app in ["Claude Code", "Codex", "已失效"] {
-                    print("\n\(app)")
-                    var emitted = Set<String>()
-                    for row in report.rows where app == "已失效" ? row.invalid : (!row.invalid && row.app == app) {
-                        if row.invalid && !emitted.insert(row.key).inserted { continue }
-                        print("\(row.number) \(row.title) · \(row.status) \(row.direction) \(row.peer) · \(Date(timeIntervalSince1970: row.updated_at)) \(row.reason)")
-                    }
-                }
-            }
             return
         }
         Overlay(url).start()

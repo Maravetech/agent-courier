@@ -7,16 +7,15 @@ Check every item, in order. **Tested** means verified by hand on the environment
 | Item | Version |
 | --- | --- |
 | OS | macOS 27.0.1 (26A434) |
-| Codex desktop app | 26.1029.61003 (also tested 26.1027.61615), bundle id `com.openai.codex` (the app bundle is `ChatGPT.app`) |
+| Codex desktop app | 26.1027.61615, bundle id `com.openai.codex` (the app bundle is `ChatGPT.app`) |
 | Codex CLI | codex-cli 0.160.0 |
 | Claude desktop app | 4.16336.0 (Code tab) |
 | cua-driver | 0.5.0 (optional, for the fallback channel) |
 | Python | 3.9.6, standard library only |
-| Swift | Apple Swift 6.4 (`swift --version`), for native AX fallback |
 
-Other versions may work but are untested. Codex 26.1029 replaced the AXRadioButton tab with Chat toolbar static text. Re-run the self-check (section 7) after an App update. A cold start has only fixture coverage: the running App was not restarted for this review.
+Other versions may work but are untested. A Codex app update can change the UI, so re-run the self-check (section 7) after updating.
 
-## 2. Required for Codex destination channels
+## 2. Required for every channel
 
 | # | Item | How to check or set up |
 | --- | --- | --- |
@@ -39,15 +38,13 @@ Other versions may work but are untested. Codex 26.1029 replaced the AXRadioButt
 | 6 | Keep the Codex app running, not minimized, on the current Space | Use `app_bring_to_current_space` if needed. It doesn't take focus | Clicks and writes are refused |
 | 7 | No clipboard grant and no full-screen control needed | Writes use whole-field AXValue replacement | — |
 
-## 4. Front end, fallback: native AX plus cua-driver
+## 4. Front end, fallback: cua-driver
 
 | # | Item | How |
 | --- | --- | --- |
 | 1 | Install trycua's CuaDriver | See the cua project. Tested with 0.5.0 |
 | 2 | Grant CuaDriver its own **Accessibility** and **Screen Recording** | `cua-driver permissions grant` |
 | 3 | Daemon running | `cua-driver status` |
-| 4 | Swift command line tools available | `swift --version`; native AX bridge imports AppKit and ApplicationServices |
-| 5 | Accessibility permission for the shell running Swift | `swift -e 'import ApplicationServices; print(AXIsProcessTrusted())'` must print `true` |
 
 Without cua-driver, agents lacking Computer use can only use the CLI channel, which reaches new sessions only.
 
@@ -62,19 +59,15 @@ Without cua-driver, agents lacking Computer use can only use the CLI channel, wh
 
 State and logs go to `$COURIER_STATE_DIR` (default `~/.local/state/courier`).
 
-## 6. Claude Code session send
-
-For `--app claude send`, install the Claude Code CLI and sign in as the same account currently used in Claude Desktop. The command checks `claude auth status --json` and compares only the account identifiers in desktop `config.json` and CLI `.claude.json`; it refuses missing or mismatched IDs and authentication override environment variables. Do not provide tokens or passwords to courier. The target must be an existing local desktop session with a unique four-digit title prefix; it may be running because `SendMessage` can queue. Pass its full CLI session ID; titles and numbers alone are refused because local and remote sessions can share them. Courier checks the target's `local_…` address under the current desktop account and the Claude Desktop route receipt. Exit 0 means accepted; only `verify` confirms arrival in the destination log, and `wait` confirms the reply. The CLI process needs network access for `SendMessage`.
-
-## 7. Not supported
+## 6. Not supported
 
 - Codex cloud tasks, or Codex on another machine. Session logs live only in the local `~/.codex`.
 - A Codex turn waiting on a human approval: `wait` times out, and the user must approve in the app.
-- Codex app closed and no Codex CLI installed: no Codex destination channel works.
+- Codex app closed and no Codex CLI installed: no channel works.
 
-## 8. Self-check after installing
+## 7. Self-check after installing
 
 1. `python3 -I scripts/courier.py find <any session title>` lists the session.
-2. Create a test session: compose a body with `compose --new` that asks for the expected `【回复】` header and a unique marker.
-3. Send it through Computer use or `send --new`, then `locate --text <snippet>` → `verify` → `wait <ID> --text <snippet>`. For native AX, first locate an existing idle test session and use its full ID and exact title. Request a reply whose first line is the expected `【回复】` header; `wait` requires that header, so a bare 「收到」 fails by design.
+2. Create a test session: compose a body with `compose --new` that asks only for the reply 「收到」.
+3. Send it through Computer use or `send --new`, then `locate --text <snippet>` → `verify` → `wait <ID> --text <snippet>`. For cua-driver, first locate an existing test session and use its full ID and exact title. Expect the reply 「收到」 and `回复抬头：✅`.
 4. The frontmost app never changes during the run. Return Codex to the page the user was on.
