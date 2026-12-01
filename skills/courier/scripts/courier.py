@@ -82,11 +82,44 @@ def one(key):
             print(f"  {d['id']}  {d.get('thread_name')}", file=sys.stderr)
         sys.exit(2)
     d = hits[0]
+    if key != d["id"]:
+        number = session_number(d.get("thread_name"), d["id"])
+        current = {item["id"] for item in load_index().values() if session_number(item.get("thread_name"), item["id"]) == number}
+        bindings = binding_ids(number)
+        if len(current | bindings) > 1:
+            print(f"编号 {number} 曾绑定多个 ID；请用完整 ID", file=sys.stderr)
+            sys.exit(2)
     path = rollout_path(d["id"])
     if not path:
         print(f"会话 {d['id']} 没有 rollout 记录", file=sys.stderr)
         sys.exit(1)
     return d, path
+
+
+def binding_ids(number):
+    path = Path(os.path.expanduser(os.environ.get("COURIER_STATE_DIR", "~/.local/state/courier"))) / "bindings.json"
+    try:
+        return set(json.loads(path.read_text(encoding="utf-8")).get(number, []))
+    except (OSError, ValueError):
+        return set()
+
+
+def remember_binding(d):
+    path = Path(os.path.expanduser(os.environ.get("COURIER_STATE_DIR", "~/.local/state/courier"))) / "bindings.json"
+    number = session_number(d.get("thread_name"), d["id"])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    ids = set(data.get(number, []))
+    if d["id"] in ids:
+        return
+    ids.add(d["id"])
+    data[number] = sorted(ids)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + "." + str(os.getpid()))
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def events(path):
@@ -623,7 +656,7 @@ def has_header(text):
 
 def session_number(thread_name, thread_id):
     import re
-    m = re.match(r"\s*(\d{3,})", thread_name or "")
+    m = re.match(r"\s*(?:codex)?(\d{3,})\b", thread_name or "")
     return m.group(1) if m else thread_id[:8]
 
 
@@ -645,10 +678,26 @@ def machine_alias(host):
     return host
 
 
+def registered_claude_token(host):
+    path = Path(os.environ.get("COURIER_MACHINES_FILE", "/Users/mac1-sun/Documents/CrossLab/ops/machines.yaml"))
+    if not path.is_file():
+        return None
+    block = re.search(r"(?ms)^  mac-" + host[-1] + r":\n(.*?)(?=^  mac-\d:|^# |\Z)", path.read_text(encoding="utf-8"))
+    if not block:
+        return None
+    match = re.search(r"^\s+Claude Code:\s*([\w-]+)", block.group(1), re.M)
+    if match:
+        return match.group(1)
+    inline = re.search(r"Claude Code:\s*([\w-]+)", block.group(1))
+    return inline.group(1) if inline else None
+
+
 def remote_dispatch(a):
     if a.app != "codex":
         print("--host 仅支持 Codex 会话", file=sys.stderr)
         return 2
+    if a.cmd == "send":
+        return remote_send(a)
     if a.cmd not in ("find", "status", "verify", "wait", "watch"):
         print("该命令尚未支持跨机执行", file=sys.stderr)
         return 2
@@ -672,13 +721,105 @@ def remote_dispatch(a):
     return result.returncode
 
 
+REMOTE_SEND = r'''
+import json, os, pathlib, re, shutil, subprocess, sys, time
+request = json.load(sys.stdin)
+home = pathlib.Path.home()
+codex = next((str(p) for p in (home/'.local/bin/codex', home/'Applications/Codex.app/Contents/Resources/codex', pathlib.Path('/Applications/Codex.app/Contents/Resources/codex'), pathlib.Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')) if p.is_file()), None)
+if not codex:
+    print('FAIL codex: target executable missing', file=sys.stderr); sys.exit(6)
+state = home/'.local/state/courier'
+owner_file = state/'dispatcher.json'
+owner = request['sender']
+if request['probe']:
+    pass
+else:
+    state.mkdir(parents=True, exist_ok=True)
+    if owner_file.exists():
+        prior = json.loads(owner_file.read_text()).get('sender')
+        if prior != owner:
+            print('FAIL dispatcher: claimed by '+str(prior), file=sys.stderr); sys.exit(2)
+    else:
+        tmp = state/('dispatcher.'+str(os.getpid())+'.tmp')
+        tmp.write_text(json.dumps({'sender':owner}))
+        try: os.link(tmp, owner_file)
+        except FileExistsError:
+            if json.loads(owner_file.read_text()).get('sender') != owner:
+                tmp.unlink(); print('FAIL dispatcher: claimed by another sender', file=sys.stderr); sys.exit(2)
+        tmp.unlink()
+argv = [codex, 'exec']
+if request['new']:
+    argv += ['--skip-git-repo-check']
+    if request['sandbox']: argv += ['-s',request['sandbox']]
+    argv += ['-']
+else:
+    argv += ['resume','--skip-git-repo-check']
+    if request['sandbox']: argv += ['-c','sandbox_mode='+request['sandbox']]
+    argv += [request['key'],'-']
+try:
+    result = subprocess.run(argv, input=request['body'], text=True, capture_output=True, cwd=str(home), timeout=900)
+except subprocess.TimeoutExpired:
+    print('FAIL codex: timeout', file=sys.stderr); sys.exit(3)
+output = result.stdout+'\n'+result.stderr
+m = re.search(r'(?m)^session id:\s*([0-9a-f-]{36})',output)
+if m: print('SESSION_ID='+m.group(1))
+print(output[-8000:])
+sys.exit(result.returncode)
+'''
+
+
+def remote_send(a):
+    if not os.path.isfile(a.file):
+        print("正文文件不存在", file=sys.stderr); return 2
+    body = Path(a.file).read_text(encoding="utf-8")
+    parsed = parse_header(body)
+    if not parsed:
+        print("拒发：正文第一行没有投递抬头", file=sys.stderr); return 2
+    if getattr(a, "probe", False) and (not a.new or "通道自检" not in body):
+        print("--probe 只用于新建通道自检", file=sys.stderr); return 2
+    if not a.new and not a.key:
+        print("续接要给完整 ID", file=sys.stderr); return 2
+    if not a.new and not re.fullmatch(r"[0-9a-f-]{36}", a.key):
+        print("跨机续接只接受完整 ID", file=sys.stderr); return 2
+    alias = machine_alias(a.host)
+    expected_dispatcher = "Claude Code·00" + a.host[-1]
+    if not getattr(a, "probe", False) and parsed[0] != expected_dispatcher:
+        print("拒发：目标机常驻派单方应为 " + expected_dispatcher, file=sys.stderr); return 2
+    payload = {"new": a.new, "key": a.key, "body": body, "sender": parsed[0], "sandbox": a.sandbox, "probe": getattr(a, "probe", False)}
+    command = "python3 -c " + shlex.quote(REMOTE_SEND)
+    try:
+        proc = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", alias, command],
+                              input=json.dumps(payload), text=True, capture_output=True, timeout=930)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print("FAIL SSH: {}".format(exc), file=sys.stderr); return 6
+    if proc.stderr: print(proc.stderr, file=sys.stderr, end="")
+    if proc.stdout: print(proc.stdout, end="")
+    if proc.returncode: return 6 if proc.returncode == 255 else proc.returncode
+    ids = re.findall(r"(?m)^SESSION_ID=([0-9a-f-]{36})$", proc.stdout)
+    if len(ids) != 1:
+        print("FAIL verify: 目标机未返回唯一 session ID", file=sys.stderr); return 1
+    sid = ids[0]
+    marker = next((line for line in body.splitlines() if line and not line.startswith(("【投递】", "（回复要求"))), "")
+    if not marker:
+        print("FAIL verify: 缺少可核对正文", file=sys.stderr); return 2
+    proof = subprocess.run(["ssh", "-o", "BatchMode=yes", alias,
+                            "COURIER_OVERLAY=0 python3 -I - --app codex verify " + shlex.quote(sid) + " --text " + shlex.quote(marker)],
+                           input=Path(__file__).read_text(encoding="utf-8"), text=True, capture_output=True, timeout=30)
+    print(proof.stdout, end="")
+    if proof.stderr: print(proof.stderr, file=sys.stderr, end="")
+    return proof.returncode
+
+
 def cmd_doctor(a):
     host = a.host or "mac1"
     if a.host and host != "mac1":
         alias = machine_alias(host)
-        probe = ("import os,shutil,subprocess,json,pathlib; "
+        probe = ("import os,shutil,subprocess,json,pathlib,re; "
                  "p=pathlib.Path.home(); "
-                 "print(json.dumps({'codex':shutil.which('codex') or next((str(x) for x in [p/'Applications/Codex.app/Contents/Resources/codex',pathlib.Path('/Applications/Codex.app/Contents/Resources/codex')] if x.exists()),''),'app':subprocess.run(['pgrep','-f','Codex.app'],capture_output=True).returncode==0,'cua':bool(shutil.which('cua-driver')),'sessions':os.access(str(p/'.codex/sessions'),os.R_OK),'courier':[(x.parent.parent.name,json.loads(x.read_text()).get('version')) for x in (p/'.claude/plugins/cache/courier-marketplace/agent-courier').glob('*/.claude-plugin/plugin.json')]}))")
+                 "app=subprocess.run(['ps','-axo','comm='],capture_output=True,text=True).stdout; "
+                 "cfg=p/'.codex/config.toml'; "
+                 "m=re.search(r'(?m)^\\s*sandbox_mode\\s*=\\s*[\\\"\\\']([^\\\"\\\']+)',cfg.read_text()) if cfg.exists() else None; "
+                 "print(json.dumps({'codex':shutil.which('codex') or next((str(x) for x in [p/'.local/bin/codex',p/'Applications/Codex.app/Contents/Resources/codex',pathlib.Path('/Applications/Codex.app/Contents/Resources/codex'),pathlib.Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex')] if x.is_file()),''),'app':any(x.strip().endswith('/Codex.app/Contents/MacOS/Codex') for x in app.splitlines()),'cua':bool(shutil.which('cua-driver')),'sessions':os.access(str(p/'.codex/sessions'),os.R_OK),'sandbox':m.group(1) if m else '(Codex default)','courier':[(x.parent.parent.name,json.loads(x.read_text()).get('version')) for x in (p/'.claude/plugins/cache/courier-marketplace/agent-courier').glob('*/.claude-plugin/plugin.json')]}))")
         try:
             proc = subprocess.run(["ssh","-o","BatchMode=yes","-o","ConnectTimeout=6",alias,"python3 -c " + shlex.quote(probe)],capture_output=True,text=True,timeout=12)
         except (OSError,subprocess.TimeoutExpired) as exc:
@@ -688,17 +829,31 @@ def cmd_doctor(a):
         try: info=json.loads(proc.stdout)
         except ValueError:
             print("FAIL ssh: 诊断响应无效"); return 6
+        if info["codex"]:
+            version_proc = subprocess.run(["ssh", "-o", "BatchMode=yes", alias,
+                                           shlex.quote(info["codex"]) + " --version"], capture_output=True, text=True, timeout=12)
+            info["codex_version"] = version_proc.stdout.strip() if version_proc.returncode == 0 else "版本读取失败"
         print("PASS ssh: {}".format(alias))
     else:
         home=Path.home()
-        info={"codex":shutil.which("codex") or "", "app":subprocess.run(["pgrep","-f","Codex.app"],capture_output=True).returncode==0,
-              "cua":bool(shutil.which("cua-driver")),"sessions":os.access(str(home/".codex/sessions"),os.R_OK),"courier":[(x.parent.parent.name,json.loads(x.read_text()).get("version")) for x in (home/".claude/plugins/cache/courier-marketplace/agent-courier").glob("*/.claude-plugin/plugin.json")]}
+        app_comm = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True).stdout
+        cfg = Path(CODEX) / "config.toml"
+        cfg_match = re.search(r'''(?m)^\s*sandbox_mode\s*=\s*["']([^"']+)''', cfg.read_text()) if cfg.exists() else None
+        info={"codex":shutil.which("codex") or next((str(x) for x in (home/".local/bin/codex", Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")) if x.is_file()), ""), "app":any(x.strip().endswith("/Codex.app/Contents/MacOS/Codex") for x in app_comm.splitlines()),
+              "cua":bool(shutil.which("cua-driver")),"sessions":os.access(str(home/".codex/sessions"),os.R_OK),"sandbox":cfg_match.group(1) if cfg_match else "(Codex default)","courier":[(x.parent.parent.name,json.loads(x.read_text()).get("version")) for x in (home/".claude/plugins/cache/courier-marketplace/agent-courier").glob("*/.claude-plugin/plugin.json")]}
         print("PASS ssh: 本机无需 SSH")
+        if info["codex"]:
+            info["codex_version"] = subprocess.run([info["codex"], "--version"], capture_output=True, text=True).stdout.strip()
     bad=False
-    for key,label in (("codex","codex 路径"),("app","Codex App 运行"),("cua","cua-driver"),("sessions","会话目录可读"),("courier","courier 安装")):
+    for key,label in (("codex","codex 路径"),("app","Codex App 运行"),("cua","cua-driver"),("sessions","会话目录可读")):
         value=info[key]; level="PASS" if value else ("WARN" if key in ("app","cua") else "FAIL")
         bad |= level=="FAIL"
         print("{} {}: {}".format(level,label,value or "不可用"))
+    print("PASS sandbox 配置: {} (config.toml；非本轮实际 rollout)".format(info["sandbox"]))
+    if info["codex"]:
+        print("PASS codex 版本: {}".format(info.get("codex_version") or "未知"))
+    print("{} courier 缓存: {}".format("PASS" if info["courier"] else "WARN", info["courier"] or "不存在"))
+    print("WARN courier 启用状态: 未核验")
     print("INFO 工作副本版本: 0.5.0（目标机安装版本见 courier 安装）")
     return 1 if bad else 0
 
@@ -709,6 +864,11 @@ def cmd_compose(a):
         allowed = "、".join(AGENTS) if AGENTS else "字母数字开头、最多 40 个字符（字母、数字、空格、. _ -）"
         print(f"发送方名称不合规：{allowed}", file=sys.stderr)
         return 2
+    if a.from_agent == "Claude Code":
+        expected = registered_claude_token(a.source_host)
+        if not expected or a.source_token != expected:
+            print("拒绝 compose：Claude Code 身份令牌与 machines.yaml 不符（或未提供）", file=sys.stderr)
+            return 2
     import re
     if not re.fullmatch(r"\d{3,}", a.from_session.strip()):
         print("--from-session 只写发送方的 session 编号（数字，例如 0007）", file=sys.stderr)
@@ -717,6 +877,7 @@ def cmd_compose(a):
         to_token = token(APP_TOKEN[APP], "新建")
     else:
         d, _ = one(a.to)
+        remember_binding(d)
         to_token = token(APP_TOKEN[APP], session_number(d.get("thread_name"), d["id"]))
     body = open(a.file, encoding="utf-8").read().strip()
     missing = dispatch_fields(body)
@@ -763,15 +924,22 @@ def cmd_send(a):
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     log = os.path.join(LOGDIR, f"send-{stamp}.log")
     if a.new:
-        argv = ["codex", "exec", "--skip-git-repo-check", "-s", a.sandbox, "-"]
+        argv = ["codex", "exec", "--skip-git-repo-check"]
+        if a.sandbox:
+            argv += ["-s", a.sandbox]
+        argv += ["-"]
         tid = None
     else:
         if not a.key:
             print("续接已有会话要给 ID 或标题；新建会话用 --new", file=sys.stderr)
             return 2
         d, _ = one(a.key)
+        remember_binding(d)
         tid = d["id"]
-        argv = ["codex", "exec", "resume", tid, "-"]
+        argv = ["codex", "exec", "resume", "--skip-git-repo-check"]
+        if a.sandbox:
+            argv += ["-c", "sandbox_mode=" + a.sandbox]
+        argv += [tid, "-"]
     since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with open(a.file, "rb") as body, open(log, "wb") as out:
         subprocess.Popen(argv, stdin=body, stdout=out, stderr=subprocess.STDOUT,
@@ -779,7 +947,8 @@ def cmd_send(a):
     deadline = time.time() + 30
     while time.time() < deadline:
         time.sleep(1)
-        txt = open(log, encoding="utf-8", errors="replace").read()
+        with open(log, encoding="utf-8", errors="replace") as log_file:
+            txt = log_file.read()
         if "active writer" in txt:
             print("被拒：目标会话在 Codex App 里开着（active writer）。改走界面通道，见 SKILL.md。")
             print(f"日志：{log}")
@@ -972,6 +1141,8 @@ def main():
     w.add_argument("--sections", choices=["warn", "fail", "off"], default="warn")
     w.set_defaults(fn=cmd_wait)
     c = sub.add_parser("compose"); c.add_argument("--from-agent", required=True)
+    c.add_argument("--source-host", choices=["mac1", "mac2", "mac3"], default="mac1")
+    c.add_argument("--source-token")
     c.add_argument("--from-session", required=True); c.add_argument("--to"); c.add_argument("--new", action="store_true")
     c.add_argument("--file", required=True); c.add_argument("--out"); c.set_defaults(fn=cmd_compose)
     lo = sub.add_parser("locate"); lo.add_argument("--text", required=True); lo.add_argument("--since")
@@ -991,7 +1162,8 @@ def main():
     check.add_argument("--to", required=True); check.set_defaults(fn=cmd_overlay_check)
     n = sub.add_parser("send"); n.add_argument("key", nargs="?"); n.add_argument("--file", required=True)
     n.add_argument("--new", action="store_true"); n.add_argument("--cwd")
-    n.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write", "danger-full-access"])
+    n.add_argument("--probe", action="store_true", help="只用于无副作用通道自检；不占用常驻派单方登记")
+    n.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"])
     n.set_defaults(fn=cmd_send)
     a = ap.parse_args()
     if a.cmd == "wait" and not (a.text or a.since):

@@ -34,9 +34,11 @@ First time? Go through [`PREREQUISITES.md`](PREREQUISITES.md) and run its self-c
 | `overlay status` | Read the overlay App's Accessibility authorization state | 0 if read |
 | `ui-tab` / `ui-switch <exact title>` / `ui-send --file <body> --session-id <ID> --expect-tab <exact title>` | Fallback front end for an existing session | `ui-send`: 0 clicked / 2 refused / 1 no send button / 5 disconnected |
 | `--app claude <find\|status\|verify\|wait\|watch\|locate\|compose>` | Read-only Claude desktop session back end (`~/.claude/projects`) | as above |
-| `send <ID> --file <body>` or `send --new --file <body>` | CLI fallback via `codex exec` | 0 submitted / 4 session held by the app |
+| `send <ID> --file <body>` or `send --new --file <body>` | CLI fallback via `codex exec`; `--sandbox` optional | 0 submitted / 4 session held by the app |
 
 Session numbers can repeat. **Always act on the session ID.**
+
+Without `--sandbox`, `send` does not pass a sandbox override and inherits the target CLI's `config.toml` setting. With `--sandbox`, new sends use `-s`; resume uses `-c sandbox_mode=...` because `codex exec resume` has no `-s` option. `doctor` reads the configured value, not the effective sandbox of a completed rollout.
 
 The back end is read-only and can read every session: open in the app, not open, or archived. Only the CLI `send` is limited by write locks.
 
@@ -139,4 +141,4 @@ Include the session ID, the `verify` line and a short summary of the reply. If y
 
 只读诊断：`python3 -I scripts/courier.py --host mac3 doctor`。
 只读寻址：`python3 -I scripts/courier.py --host mac3 find '<标题片段>'`，随后用完整 ID 执行 `--host mac3 status <ID>`、`verify <ID> --text '<唯一片段>'`、`wait <ID> --text '<唯一片段>'`。
-跨机 send 尚未实现；不得把本机 send 当成跨机投递。
+跨机 `--host mac3 send --new --file <body>` 在目标机调用其绝对路径 Codex CLI，并在目标机 rollout 读回 verify；续接只接受完整 ID。常规派单方必须是该目标机常驻会话 `Claude Code·001/002/003`；目标机 `~/.local/state/courier/dispatcher.json` 首次记录派单方，另一发送方被拒绝。无副作用自检可加 `--probe`，不占用常驻派单方登记。该守门要求目标机写一个状态文件，Codex 本身仍只写自己的会话记录。跨机调用同步等待最多 900 秒；超时可能已有回合在跑，须先用 `locate` 核实。`compose` 的 Claude Code 来源必须给 `--source-token Sun-Claude-Code`（或对应机器令牌）并可用 `--source-host` 指定来源机器。

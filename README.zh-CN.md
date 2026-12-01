@@ -1,4 +1,4 @@
-Version 0.5.0 (worktree candidate). `doctor [--host mac1|mac2|mac3]` provides read-only checks; `--host` supports read-only find/status/verify/wait/watch.
+Version 0.5.0（工作副本）。`doctor [--host mac1|mac2|mac3]` 检查 CLI 路径与版本、App 进程、courier 缓存和配置中的 sandbox。`--host` 支持 find/status/verify/wait/watch，也支持经目标机 Codex CLI 执行 send。跨机 send 会在目标机 courier 状态目录写入派单方登记；未传 `--sandbox` 时继承目标机 Codex 配置。
 
 <img src=".claude-plugin/icon.png" width="96" alt="agent-courier icon">
 

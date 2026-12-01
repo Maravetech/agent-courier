@@ -76,6 +76,7 @@ class CourierTest(unittest.TestCase):
         self.assertEqual(self.run_cli("find", "00159")[0], 0)
         self.assertEqual(self.run_cli("find", TID)[0], 0)
         self.assertEqual(self.run_cli("find", "nope")[0], 1)
+        self.assertEqual(courier.session_number("codex191 Test", TID), "191")
 
     def test_ambiguous(self):
         code, out = self.run_cli("status", "00")
@@ -147,12 +148,13 @@ class CourierTest(unittest.TestCase):
     def test_compose(self):
         body = self.write("b.txt", "action: do\ntarget: Codex\nparams: thing\nevidence_required: rollout")
         out_file = os.path.join(self.tmp.name, "o.txt")
-        code, out = self.run_cli("compose", "--from-agent", "Claude Code", "--from-session", "0007",
+        code, out = self.run_cli("compose", "--from-agent", "Claude Code", "--source-token", "Sun-Claude-Code", "--from-session", "0007",
                                  "--to", TID, "--file", body, "--out", out_file)
         self.assertEqual(code, 0, out)
         text = Path(out_file).read_text(encoding="utf-8")
         self.assertTrue(text.startswith("【投递】Claude Code·0007 → Codex·00159"))
         self.assertIn("【回复】Codex·00159 → Claude Code·0007", text)
+        self.assertEqual(self.run_cli("compose", "--from-agent", "Claude Code", "--source-token", "wrong", "--from-session", "0007", "--to", TID, "--file", body)[0], 2)
         code, out = self.run_cli("compose", "--from-agent", "Hermes", "--from-session", "12", "--new", "--file", body)
         self.assertEqual(code, 2)  # session number must be 3+ digits
         code, out = self.run_cli("compose", "--from-agent", "bad|name", "--from-session", "0007", "--new", "--file", body)
@@ -170,6 +172,48 @@ class CourierTest(unittest.TestCase):
         body = self.write("b.txt", "no header here")
         self.assertEqual(self.run_cli("send", "--new", "--file", body)[0], 2)
         self.assertEqual(self.run_cli("ui-send", "--file", body, "--expect-tab", "00159")[0], 2)
+
+    def test_send_sandbox_inheritance_and_resume_trust(self):
+        body = self.write("delivery.txt", "【投递】Claude Code·0007 → Codex·新建\n\nprobe")
+        for sandbox in (None, "read-only"):
+            args = SimpleNamespace(file=body, new=True, key=None, sandbox=sandbox, cwd=None)
+            calls = []
+            with patch.object(courier, "LOGDIR", os.path.join(self.tmp.name, "state")), \
+                 patch.object(courier, "overlay_check", return_value=0), \
+                 patch.object(courier.subprocess, "Popen", side_effect=lambda argv, **kw: calls.append(argv)), \
+                 patch.object(courier.time, "sleep"), patch.object(courier.time, "time", side_effect=[0, 0, 31]):
+                courier.cmd_send(args)
+            self.assertEqual("-s" in calls[0], sandbox is not None)
+            self.assertIn("--skip-git-repo-check", calls[0])
+        body = self.write("resume.txt", "【投递】Claude Code·0007 → Codex·00159\n\nprobe")
+        args = SimpleNamespace(file=body, new=False, key=TID, sandbox=None, cwd=None)
+        calls = []
+        with patch.object(courier, "LOGDIR", os.path.join(self.tmp.name, "state")), \
+             patch.object(courier, "CODEX", self.tmp.name), patch.object(courier, "INDEX", os.path.join(self.tmp.name, "session_index.jsonl")), \
+             patch.object(courier, "overlay_check", return_value=0), \
+             patch.object(courier.subprocess, "Popen", side_effect=lambda argv, **kw: calls.append(argv)), \
+             patch.object(courier.time, "sleep"), patch.object(courier.time, "time", side_effect=[0, 0, 31]):
+            courier.cmd_send(args)
+        self.assertIn("--skip-git-repo-check", calls[0])
+        self.assertNotIn("-s", calls[0])
+
+    def test_number_binding_rejects_reused_number_but_id_works(self):
+        env = dict(self.env)
+        state = Path(env["COURIER_STATE_DIR"])
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "bindings.json").write_text(json.dumps({"00159": [TID2]}))
+        self.assertEqual(self.run_cli("status", "00159", env=env)[0], 2)
+        self.assertEqual(self.run_cli("status", TID, env=env)[0], 0)
+
+    def test_remote_send_requires_full_id_and_header(self):
+        body = self.write("remote.txt", "【投递】Claude Code·001 → Codex·00159\n\nprobe")
+        args = SimpleNamespace(file=body, new=False, key="00159", host="mac3", sandbox=None)
+        with patch.object(courier.subprocess, "run", side_effect=AssertionError("SSH must not run")):
+            self.assertEqual(courier.remote_send(args), 2)
+        args.key = TID
+        Path(body).write_text("invalid")
+        with patch.object(courier.subprocess, "run", side_effect=AssertionError("SSH must not run")):
+            self.assertEqual(courier.remote_send(args), 2)
 
 
     def test_ui_send_requires_exact_target_and_rechecks_before_click(self):

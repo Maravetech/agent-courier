@@ -1,6 +1,7 @@
 ## 0.5.0 (local candidate)
+- Follow-up: inherit Codex sandbox by default; trust-safe resume; target-host send and verify; registry token check; persistent local number bindings; target dispatcher claim; doctor App, CLI path/version, cache, and configured sandbox diagnostics.
 - Added read-only cross-host routing and doctor; compose four-field validation; wait section warnings.
-- Open P0: remote send, persistent session binding, identity token verification, single dispatcher, App writer recovery, handoff/in-flight ID. TODO P1/P2: UI/overlay regression and publication.
+- Open P0: App writer recovery, handoff/in-flight ID, complete historical binding and concurrent binding writes. TODO P1/P2: UI/overlay regression and publication.
 
 # Changelog
 
